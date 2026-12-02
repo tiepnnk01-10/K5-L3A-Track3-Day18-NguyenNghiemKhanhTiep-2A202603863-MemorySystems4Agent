@@ -252,7 +252,7 @@ Repo không có API key nên không có log live thật để so với offline. 
 
 ## AI, tài liệu tham khảo và khó khăn
 
-- **Công cụ AI**: Claude Code (Anthropic), dùng để đọc đề, gợi ý cấu trúc code, viết regex trích fact, thiết kế và viết phần bonus B1/B2, viết test, review code và soạn báo cáo.
+- **Công cụ AI**: Claude Code (Anthropic), dùng để đọc đề, gợi ý cấu trúc code, viết regex trích fact, thiết kế phần bonus B1/B2, viết test, review code.
   - Cách tự kiểm chứng: chạy lại toàn bộ test và benchmark trên máy; in từng câu trả lời recall và đối chiếu thủ công với `User.md` và summary; đọc từng finding của bước review và thử lại bằng input cụ thể trước khi sửa.
   - Mọi số liệu trong báo cáo đều lấy từ log chạy thật.
 - **Tài liệu**: `docs/contracts.md`, `docs/CHECKPOINTS.md`, `docs/student_guide.md`, `docs/RUBRIC.md`; helper `vi_text.py` của đề; tài liệu Python cho `re`, `unicodedata`, `pathlib`, `tempfile`.
