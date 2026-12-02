@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -36,6 +37,15 @@ MULTI_VALUE_FIELDS = frozenset({"interests", "response_style"})
 MAX_MULTI_VALUES = 6
 LIST_SEPARATOR = "; "
 MAX_LIST_ITEM_WORDS = {"interests": 4, "response_style": 8}
+
+# Bonus B1: độ tin cậy heuristic của fact trích được.
+CONFIDENCE_EXPLICIT = 0.95  # "mình tên là X"
+CONFIDENCE_STRONG = 0.9  # "mình đang sống ở X", "đồ uống yêu thích là X"
+CONFIDENCE_PATTERN = 0.85  # chức danh nghề nghiệp
+CONFIDENCE_PREFERENCE = 0.8  # sở thích, style
+CONFIDENCE_WEAK_CUE = 0.75  # "mình ở X" / "làm việc ở X" (không có động từ cư trú rõ)
+CONFIDENCE_HEDGED = 0.4  # "có lẽ / sẽ / nghe nói / hình như ..."
+DEFAULT_MIN_CONFIDENCE = 0.7  # khớp DEFAULT_CONFIDENCE_THRESHOLD trong config.py
 
 SUMMARY_ROLE = "summary"
 SUMMARY_FACT_PREFIX = "[fact] "
@@ -110,6 +120,28 @@ def merge_fact_value(field_name: str, old: str | None, new: str) -> str:
             newest_first.append(item)
     kept = list(reversed(newest_first))[-MAX_MULTI_VALUES:]
     return LIST_SEPARATOR.join(kept)
+
+
+SECONDS_PER_DAY = 86_400
+META_FILENAME = "User.meta.json"
+
+
+@dataclass(frozen=True)
+class MemoryDecayPolicy:
+    """Bonus B2: quên dần các mục preference không còn được nhắc lại.
+
+    score(mục) = mentions × 0.5 ** (tuổi_ngày / half_life_days), tuổi tính từ lần nhắc cuối.
+    Mục có score < min_score bị xoá khỏi User.md. Chỉ áp dụng cho `decayable_fields`
+    (mặc định interests, response_style); tên/nơi ở/nghề... không bao giờ decay vì chúng chỉ
+    nên đổi bằng correction tường minh, không phải vì người dùng im lặng.
+    """
+
+    half_life_days: float = 30.0
+    min_score: float = 0.3
+    decayable_fields: frozenset[str] = MULTI_VALUE_FIELDS
+
+    def score(self, mentions: int, age_days: float) -> float:
+        return mentions * 0.5 ** (max(0.0, age_days) / self.half_life_days)
 
 
 @dataclass
@@ -203,6 +235,78 @@ class UserProfileStore:
 
         return [key for key in PROFILE_FIELDS if key in updates and self.upsert_fact(user_id, key, updates[key])]
 
+    def set_fact(self, user_id: str, field_name: str, value: str | None) -> bool:
+        """Đặt đúng giá trị (không gộp); `None`/rỗng thì xoá dòng fact. Trả True nếu đổi."""
+
+        content = self.read_text(user_id)
+        current = parse_profile_facts(content).get(field_name)
+        if current is None:
+            return self.upsert_fact(user_id, field_name, value) if value else False
+        old_line = f"- {PROFILE_FIELDS[field_name]}: {current}"
+        if not value:
+            target = old_line + "\n" if old_line + "\n" in content else old_line
+            return self.edit_text(user_id, target, "")
+        if value == current:
+            return False
+        return self.edit_text(user_id, old_line, f"- {PROFILE_FIELDS[field_name]}: {value}")
+
+    # ---- metadata cho decay (bonus B2) ---------------------------------------
+
+    def meta_path_for(self, user_id: str) -> Path:
+        return self.path_for(user_id).with_name(META_FILENAME)
+
+    def read_meta(self, user_id: str) -> dict[str, dict[str, dict[str, object]]]:
+        path = self.meta_path_for(user_id)
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_bytes().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+
+    def _write_meta(self, user_id: str, meta: dict[str, dict[str, dict[str, object]]]) -> None:
+        path = self.meta_path_for(user_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8"))
+        os.replace(tmp, path)
+
+    def record_mentions(self, user_id: str, updates: dict[str, str], now: float, fields: frozenset[str]) -> None:
+        """Ghi số lần nhắc và thời điểm nhắc cuối cho từng mục của field có thể decay."""
+
+        relevant = {key: value for key, value in updates.items() if key in fields}
+        if not relevant:
+            return
+        meta = {key: dict(items) for key, items in self.read_meta(user_id).items()}
+        for key, value in relevant.items():
+            items = meta.setdefault(key, {})
+            for item in split_list_value(value):
+                previous = items.get(_fold(item), {})
+                items[_fold(item)] = {"mentions": int(previous.get("mentions", 0)) + 1, "last_seen": now}
+        self._write_meta(user_id, meta)
+
+    def apply_decay(self, user_id: str, policy: MemoryDecayPolicy, now: float) -> list[str]:
+        """Xoá các mục có score < min_score; mục không có metadata (ghi tay) được giữ. Trả mục bị xoá."""
+
+        meta = self.read_meta(user_id)
+        facts = self.facts(user_id)
+        forgotten: list[str] = []
+        for key in sorted(policy.decayable_fields & facts.keys()):
+            kept: list[str] = []
+            for item in split_list_value(facts[key]):
+                info = meta.get(key, {}).get(_fold(item))
+                if info is None:
+                    kept.append(item)
+                    continue
+                age_days = (now - float(info["last_seen"])) / SECONDS_PER_DAY
+                if policy.score(int(info["mentions"]), age_days) >= policy.min_score:
+                    kept.append(item)
+                else:
+                    forgotten.append(item)
+                    meta[key] = {k: v for k, v in meta[key].items() if k != _fold(item)}
+            self.set_fact(user_id, key, LIST_SEPARATOR.join(kept) or None)
+        if forgotten:
+            self._write_meta(user_id, meta)
+        return forgotten
+
 
 # ---------------------------------------------------------------------------
 # Extraction: câu tiếng Việt -> fact ổn định
@@ -231,6 +335,15 @@ _JOB_VI_TITLE = re.compile(
 )
 _JOB_VI_CUT = re.compile(r"\s+(?:ở|tại|cho|từ|được|nữa|rồi)\b.*$", _I)
 _RESIDENCE_CUE = re.compile(r"\b(?:ở|sống|chuyển|dọn|tại)\b", _I)
+_STRONG_RESIDENCE = re.compile(
+    r"\b(?:sống|đang ở|giờ ở|hiện ở|vẫn ở|chuyển sang|chuyển ra|chuyển vào|chuyển về|chuyển đến|dọn)\b", _I
+)
+# Rào đón / dự định / tin đồn: fact chưa chắc chắn (bonus B1).
+_HEDGE = re.compile(
+    r"\b(?:có lẽ|có thể|hình như|chắc là|không chắc|biết đâu|cân nhắc|dự định|định chuyển|tính chuyển"
+    r"|sẽ|sắp|nghe nói|maybe)\b",
+    _I,
+)
 _NAME = re.compile(
     r"(?:\b(?:mình|tôi|em)\s+tên\s+(?:là\s+)?"
     r"|\btên\s+(?:của\s+)?(?:mình|tôi|em)\s+(?:vẫn\s+)?là\s+"
@@ -392,37 +505,75 @@ _CLAUSE_EXTRACTORS = (
 _SENTENCE_PATTERNS = (("favorite_drink", _DRINK), ("favorite_food", _FOOD), ("pet", _PET))
 
 
-def _sentence_updates(sentence: str) -> dict[str, str]:
-    updates: dict[str, str] = {}
+@dataclass(frozen=True)
+class FactCandidate:
+    """Một fact trích được kèm độ tin cậy heuristic trong [0, 1] (bonus B1)."""
+
+    field: str
+    value: str
+    confidence: float
+
+
+def _clause_confidence(field_name: str, clause: str) -> float:
+    if _HEDGE.search(clause):
+        return CONFIDENCE_HEDGED
+    if field_name == "name":
+        return CONFIDENCE_EXPLICIT
+    if field_name == "location":
+        return CONFIDENCE_STRONG if _STRONG_RESIDENCE.search(clause) else CONFIDENCE_WEAK_CUE
+    return CONFIDENCE_PATTERN
+
+
+def _sentence_candidates(sentence: str) -> list[FactCandidate]:
+    candidates: list[FactCandidate] = []
     for clause in _clauses(sentence):
         for key, extractor in _CLAUSE_EXTRACTORS:
             value = extractor(clause)
             if value:
-                updates[key] = value
+                candidates.append(FactCandidate(key, value, _clause_confidence(key, clause)))
+    hedged = bool(_HEDGE.search(sentence))
     for key, pattern in _SENTENCE_PATTERNS:
         match = pattern.search(sentence)
         value = _clean_value(match.group("v")) if match else ""
         if value:
-            updates[key] = value
-    for key, items in (("response_style", _extract_style(sentence)), ("interests", _extract_interests(sentence))):
-        if items:
-            updates[key] = LIST_SEPARATOR.join(items)
-    return updates
+            candidates.append(FactCandidate(key, value, CONFIDENCE_HEDGED if hedged else CONFIDENCE_STRONG))
+    style = _extract_style(sentence)
+    if style:
+        # Không hạ điểm style vì hedge: "trả lời ngắn gọn khi có thể" vẫn là preference chắc chắn.
+        candidates.append(FactCandidate("response_style", LIST_SEPARATOR.join(style), CONFIDENCE_PREFERENCE))
+    interests = _extract_interests(sentence)
+    if interests:
+        confidence = CONFIDENCE_HEDGED if hedged else CONFIDENCE_PREFERENCE
+        candidates.append(FactCandidate("interests", LIST_SEPARATOR.join(interests), confidence))
+    return candidates
 
 
-def extract_profile_updates(message: str) -> dict[str, str]:
+def extract_profile_candidates(message: str) -> list[FactCandidate]:
+    """Mọi fact ứng viên (kể cả độ tin cậy thấp) theo thứ tự xuất hiện; câu hỏi bị bỏ."""
+
+    return [
+        candidate
+        for sentence in split_sentences(message)
+        if not is_question(sentence)
+        for candidate in _sentence_candidates(sentence)
+    ]
+
+
+def extract_profile_updates(message: str, min_confidence: float = DEFAULT_MIN_CONFIDENCE) -> dict[str, str]:
     """Trích fact ổn định từ một message của user, trả dict field -> giá trị (chuỗi).
 
     - Bỏ câu hỏi (dấu `?` hoặc kết thúc bằng từ nghi vấn).
     - Nơi ở/nghề chỉ lấy từ mệnh đề khẳng định: bỏ mệnh đề phủ định ("không còn...") và nhiễu
       ("chỉ là câu đùa", "nơi đi họp", "lúc đầu", "nếu..."); mệnh đề sau cùng thắng (correction).
     - Field nhiều giá trị (interests, response_style) trả về các mục nối bằng "; ".
+    - Bonus B1: chỉ giữ fact có confidence >= `min_confidence` (mặc định 0.7, khớp
+      `DEFAULT_CONFIDENCE_THRESHOLD` của config); câu rào đón ("có lẽ", "sẽ", "nghe nói"...) = 0.4.
     """
 
     updates: dict[str, str] = {}
-    for sentence in split_sentences(message):
-        if not is_question(sentence):
-            updates = merge_updates(updates, _sentence_updates(sentence))
+    for candidate in extract_profile_candidates(message):
+        if candidate.confidence >= min_confidence:
+            updates = merge_updates(updates, {candidate.field: candidate.value})
     return updates
 
 

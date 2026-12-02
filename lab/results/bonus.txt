@@ -1,0 +1,17 @@
+Bonus experiments (offline, deterministic)
+
+## B1 — Confidence threshold (3 hội thoại ngoài dataset, có câu rào đón/tin đồn)
+
+| Confidence threshold | Recall | Answers with wrong/unconfirmed fact | Facts written to User.md |
+|---:|---:|---:|---:|
+| 0.0 | 0.333 | 2/3 | 9 |
+| 0.7 | 1.000 | 0/3 | 8 |
+| 0.9 | 0.667 | 0/3 | 6 |
+
+## B2 — Memory decay (đồng hồ giả, hỏi ở ngày 120)
+
+| Policy | Mối quan tâm còn trong User.md (ngày 120) | Stale bị quên | Fact còn đúng giữ | Tên + nơi ở giữ | User.md (bytes) |
+|---|---|---:|---:|---:|---:|
+| Không decay | Rust; Go; Python | 0/2 | có | có | 113 |
+| Decay half-life 30 ngày | Python | 2/2 | có | có | 103 |
+| Decay half-life 7 ngày (quá gắt) | (trống) | 2/2 | KHÔNG | có | 64 |

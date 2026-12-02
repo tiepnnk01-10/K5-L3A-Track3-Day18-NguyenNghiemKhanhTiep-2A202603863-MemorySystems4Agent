@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +9,7 @@ from config import LabConfig, load_config
 from memory_store import (
     PROFILE_FIELDS,
     CompactMemoryManager,
+    MemoryDecayPolicy,
     UserProfileStore,
     compose_answer,
     estimate_tokens,
@@ -50,6 +53,10 @@ class AdvancedAgent:
         self.thread_prompt_tokens: dict[str, int] = {}
         # thread_id công khai -> các khoá memory nội bộ (user + thread) để không trộn lịch sử user.
         self._thread_keys: dict[str, list[str]] = {}
+        # Bonus B2: decay tắt mặc định (benchmark core không đổi); bật bằng cách gán policy.
+        # `clock` trả epoch seconds, có thể thay bằng đồng hồ giả để thí nghiệm xác định.
+        self.decay_policy: MemoryDecayPolicy | None = None
+        self.clock: Callable[[], float] = time.time
 
         # (Tuỳ chọn, bonus) bật live mode khi config cho phép, ví dụ:
         # if not force_offline and self.config.live_mode:
@@ -83,8 +90,12 @@ class AdvancedAgent:
     def _reply_offline(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
         """extract -> ghi User.md -> append user -> đo prompt -> trả lời -> append assistant -> counter."""
 
-        updates = extract_profile_updates(message)
+        updates = extract_profile_updates(message, self.config.confidence_threshold)
         changed = self.profile_store.apply_updates(user_id, updates)
+        if self.decay_policy is not None:
+            now = self.clock()
+            self.profile_store.record_mentions(user_id, updates, now, self.decay_policy.decayable_fields)
+            self.profile_store.apply_decay(user_id, self.decay_policy, now)
         key = self._key(user_id, thread_id)
         self.compact_memory.append(key, "user", message)
         prompt_tokens = self._estimate_prompt_context_tokens(user_id, thread_id)

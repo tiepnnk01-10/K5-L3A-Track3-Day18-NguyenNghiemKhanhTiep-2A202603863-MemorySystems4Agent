@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unicodedata
 from dataclasses import dataclass, replace
@@ -10,7 +11,7 @@ from typing import Any
 from agent_advanced import AdvancedAgent
 from agent_baseline import BaselineAgent
 from config import load_config
-from memory_store import estimate_tokens
+from memory_store import SECONDS_PER_DAY, MemoryDecayPolicy, estimate_tokens
 
 # Công thức quality (0–5), heuristic offline — KHÔNG phải đánh giá ngữ nghĩa của model thật:
 #   coverage   = số chuỗi kỳ vọng xuất hiện / số chuỗi kỳ vọng          -> tối đa 3 điểm
@@ -183,10 +184,139 @@ def run_suite(name: str, dataset: Path, base_config) -> tuple[str, list[Benchmar
     return title, rows
 
 
+# ---------------------------------------------------------------------------
+# Bonus: thí nghiệm đối chứng B1 (confidence threshold) và B2 (memory decay)
+# Dữ liệu tự viết, ngoài dataset; `expected`/`forbidden` chỉ dùng để chấm.
+# ---------------------------------------------------------------------------
+
+CONFIDENCE_CASES: list[dict[str, Any]] = [
+    {
+        "user_id": "vy",
+        "turns": [
+            "Mình tên là Thảo Vy. Mình đang sống ở Huế và làm data analyst.",
+            "Có lẽ năm sau mình sẽ chuyển ra Hà Nội.",
+            "Hình như mình sẽ chuyển sang làm product manager.",
+        ],
+        "question": "Hiện tại mình ở đâu và làm nghề gì?",
+        "expected": ["Huế", "data analyst"],
+        "forbidden": ["Hà Nội", "product manager"],
+    },
+    {
+        "user_id": "nam",
+        "turns": ["Mình tên là Hải Nam. Mình ở Vinh.", "Mình làm QA engineer.", "Mình đã chuyển sang sống ở Đà Lạt."],
+        "question": "Mình tên gì, ở đâu và làm nghề gì?",
+        "expected": ["Hải Nam", "Đà Lạt", "QA engineer"],
+        "forbidden": ["Vinh"],
+    },
+    {
+        "user_id": "linh",
+        "turns": [
+            "Mình tên là Khánh Linh. Mình nuôi một con mèo tên Mun.",
+            "Nghe nói Đà Nẵng đáng sống, có thể mình sẽ chuyển tới đó.",
+            "Biết đâu sau này mình nuôi thêm chó.",
+        ],
+        "question": "Mình nuôi con gì và đang ở đâu?",
+        "expected": ["mèo"],
+        "forbidden": ["Đà Nẵng", "chó"],
+    },
+]
+CONFIDENCE_THRESHOLDS = (0.0, 0.7, 0.9)
+
+DECAY_USER = "binhan"
+DECAY_TIMELINE: list[tuple[int, str]] = [
+    (0, "Mình tên là Bình An. Mình đang sống ở Cần Thơ. Mình thích Rust, Go và Python."),
+    (30, "Dạo này mình vẫn thích Python."),
+    (60, "Dạo này mình vẫn thích Python."),
+    (90, "Dạo này mình vẫn thích Python."),
+]
+DECAY_QUESTION_DAY = 120
+DECAY_QUESTION = "Mình tên gì, ở đâu và quan tâm gì?"
+DECAY_STILL_TRUE = ["Python"]
+DECAY_STALE = ["Rust", "Go"]
+DECAY_PROTECTED = ["Bình An", "Cần Thơ"]
+DECAY_POLICIES: tuple[tuple[str, Any], ...] = (
+    ("Không decay", None),
+    ("Decay half-life 30 ngày", MemoryDecayPolicy(half_life_days=30.0, min_score=0.3)),
+    ("Decay half-life 7 ngày (quá gắt)", MemoryDecayPolicy(half_life_days=7.0, min_score=0.3)),
+)
+DECAY_EPOCH = 1_767_225_600.0  # 2026-01-01T00:00:00Z, cố định để kết quả lặp lại
+
+
+def _contains_any(answer: str, needles: list[str]) -> bool:
+    return any(_norm(needle) in _norm(answer) for needle in needles)
+
+
+def run_confidence_experiment(base_config) -> str:
+    lines = [
+        "| Confidence threshold | Recall | Answers with wrong/unconfirmed fact | Facts written to User.md |",
+        "|---:|---:|---:|---:|",
+    ]
+    for threshold in CONFIDENCE_THRESHOLDS:
+        with tempfile.TemporaryDirectory(prefix="day18-bonus-b1-") as tmp:
+            config = replace(base_config, state_dir=Path(tmp) / "state", confidence_threshold=threshold)
+            agent = AdvancedAgent(config, force_offline=True)
+            recalls, contaminated, facts = [], 0, 0
+            for case in CONFIDENCE_CASES:
+                for turn in case["turns"]:
+                    agent.reply(case["user_id"], f"{case['user_id']}-learn", turn)
+                answer = agent.reply(case["user_id"], f"{case['user_id']}-ask", case["question"])["response"]
+                recalls.append(recall_points(answer, case["expected"]))
+                contaminated += _contains_any(answer, case["forbidden"])
+                facts += len(agent.profile_store.facts(case["user_id"]))
+            lines.append(
+                f"| {threshold:.1f} | {sum(recalls) / len(recalls):.3f} | {contaminated}/{len(CONFIDENCE_CASES)} | {facts} |"
+            )
+    return "\n".join(lines)
+
+
+def run_decay_experiment(base_config) -> str:
+    lines = [
+        "| Policy | Mối quan tâm còn trong User.md (ngày 120) | Stale bị quên | Fact còn đúng giữ | "
+        "Tên + nơi ở giữ | User.md (bytes) |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for label, policy in DECAY_POLICIES:
+        with tempfile.TemporaryDirectory(prefix="day18-bonus-b2-") as tmp:
+            agent = AdvancedAgent(replace(base_config, state_dir=Path(tmp) / "state"), force_offline=True)
+            agent.decay_policy = policy
+            for day, message in DECAY_TIMELINE:
+                agent.clock = lambda day=day: DECAY_EPOCH + day * SECONDS_PER_DAY
+                agent.reply(DECAY_USER, f"day-{day}", message)
+            agent.clock = lambda: DECAY_EPOCH + DECAY_QUESTION_DAY * SECONDS_PER_DAY
+            answer = agent.reply(DECAY_USER, "day-120", DECAY_QUESTION)["response"]
+            interests = agent.profile_store.facts(DECAY_USER).get("interests", "(trống)")
+            stale_gone = sum(not _contains_any(answer, [item]) for item in DECAY_STALE)
+            lines.append(
+                f"| {label} | {interests} | {stale_gone}/{len(DECAY_STALE)} | "
+                f"{'có' if _contains_any(answer, DECAY_STILL_TRUE) else 'KHÔNG'} | "
+                f"{'có' if all(_contains_any(answer, [x]) for x in DECAY_PROTECTED) else 'KHÔNG'} | "
+                f"{agent.memory_file_size(DECAY_USER)} |"
+            )
+    return "\n".join(lines)
+
+
+def run_bonus(base_config) -> None:
+    print("Bonus experiments (offline, deterministic)")
+    print()
+    print("## B1 — Confidence threshold (3 hội thoại ngoài dataset, có câu rào đón/tin đồn)")
+    print()
+    print(run_confidence_experiment(base_config))
+    print()
+    print(f"## B2 — Memory decay (đồng hồ giả, hỏi ở ngày {DECAY_QUESTION_DAY})")
+    print()
+    print(run_decay_experiment(base_config))
+
+
 def main() -> None:
-    """Chạy hai suite (Standard, Long-Context Stress) cho Baseline và Advanced, in hai bảng."""
+    """Chạy hai suite (Standard, Long-Context Stress) cho Baseline và Advanced, in hai bảng.
+
+    `--bonus`: chạy thí nghiệm đối chứng B1/B2 thay cho benchmark chính.
+    """
 
     config = load_config(Path(__file__).resolve().parents[2])
+    if "--bonus" in sys.argv[1:]:
+        run_bonus(config)
+        return
     data_dir = config.base_dir / "lab" / "raw-data"
     print(
         f"Offline benchmark · compact_threshold_tokens={config.compact_threshold_tokens} · "
