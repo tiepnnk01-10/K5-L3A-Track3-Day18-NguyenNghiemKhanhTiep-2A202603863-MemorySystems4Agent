@@ -4,7 +4,7 @@
 
 - Họ và tên: Nguyễn Nghiêm Khánh Tiệp
 - MSSV: 2A202603863
-- Link repo và commit code đã chạy: https://github.com/tiepnnk01-10/K5-L3A-Track3-Day18-NguyenNghiemKhanhTiep-2A202603863-MemorySystems4Agent. Code commit `231d97a`; các log trong `lab/results/` được sinh từ đúng code của commit này.
+- Link repo và commit code đã chạy: https://github.com/tiepnnk01-10/K5-L3A-Track3-Day18-NguyenNghiemKhanhTiep-2A202603863-MemorySystems4Agent. Code commit `f42874c` (core + bonus); các log trong `lab/results/` được sinh từ đúng code của commit này.
 - Môi trường: Windows 10 Pro 10.0.19044, Python 3.14.8. `.venv` cài `lab/config/requirements.txt` gồm pytest 8.4.2, python-dotenv 1.0.1, tabulate 0.9.0. Chạy offline, không có API key.
 - Lệnh chạy từ root repo:
 
@@ -13,12 +13,13 @@ python -m venv .venv && .venv/Scripts/python.exe -m pip install -r lab/config/re
 set -o pipefail
 .venv/Scripts/python.exe lab/tools/check_frozen.py                     # FROZEN OK: 39/39
 .venv/Scripts/python.exe lab/tools/test_lab.py lab/tests/autograder -q 2>&1 | tee lab/results/pytest-core.txt     # 27 passed
-.venv/Scripts/python.exe lab/tools/test_lab.py lab/tests/student -q 2>&1 | tee lab/results/pytest-student.txt     # 18 passed
+.venv/Scripts/python.exe lab/tools/test_lab.py lab/tests/student -q 2>&1 | tee lab/results/pytest-student.txt     # 28 passed
 .venv/Scripts/python.exe lab/src/benchmark.py 2>&1 | tee lab/results/benchmark.txt
-.venv/Scripts/python.exe lab/tools/test_lab.py -q                       # 65 passed
+.venv/Scripts/python.exe lab/src/benchmark.py --bonus 2>&1 | tee lab/results/bonus.txt                          # bonus B1/B2
+.venv/Scripts/python.exe lab/tools/test_lab.py -q                       # 75 passed
 ```
 
-Cả ba lệnh lưu log đều trả mã thoát 0.
+Cả bốn lệnh lưu log đều trả mã thoát 0.
 
 ## Thiết kế CP1–CP3
 
@@ -132,7 +133,7 @@ Số liệu lấy từ log gốc [`lab/results/benchmark.txt`](../../lab/results
   2. Summary chỉ giữ fact có cấu trúc và câu đầu của 6 message, nên các chi tiết số liệu trong stress test (Artemis, X-59, WMO) bị mất sau khi nén.
   3. Style là danh sách gộp: khi người dùng đổi ngược preference, mục cũ vẫn còn cho đến khi bị đẩy ra.
   4. Recall so khớp chuỗi: một câu trả lời liệt kê cả giá trị cũ lẫn mới vẫn được điểm. Vì vậy test correction kiểm cả các chuỗi **không** được xuất hiện.
-- **Test cá nhân** (`lab/tests/student/test_agents.py`; log [`pytest-student.txt`](../../lab/results/pytest-student.txt): 18 passed):
+- **Test cá nhân** (`lab/tests/student/test_agents.py`; log [`pytest-student.txt`](../../lab/results/pytest-student.txt): 28 passed, trong đó 18 test phần bắt buộc và 10 test bonus ở `test_bonus.py`):
   1. `test_user_markdown_read_write_edit`:
      - Đọc user chưa có file trả `""`.
      - Ghi; edit có thấy, không thấy và với chuỗi rỗng.
@@ -163,8 +164,68 @@ Số liệu lấy từ log gốc [`lab/results/benchmark.txt`](../../lab/results
 
 ## Bonus và tự đánh giá
 
-- Bonus: **không thực hiện** B1 (confidence threshold), B2 (memory decay) và B3 (live mode). `_maybe_build_langchain_agent` ném `NotImplementedError` kèm thông báo rõ ràng; phần core luôn chạy offline.
-- Tự chấm phần bắt buộc (điểm cuối cùng do TA quyết định):
+Log bonus: [`lab/results/bonus.txt`](../../lab/results/bonus.txt), tạo bằng `python lab/src/benchmark.py --bonus`. Đây là thí nghiệm offline, xác định: chạy hai lần rồi `diff` cho kết quả giống hệt nhau. Bonus không làm thay đổi benchmark chính: decay tắt mặc định, ngưỡng mặc định 0.7 không chặn fact nào của hai dataset, và `benchmark.txt` giữ nguyên từng byte sau khi thêm bonus. Test nằm ở `lab/tests/student/test_bonus.py` (10 test).
+
+### B1 — Confidence threshold có tác dụng
+
+- **Cách làm** (`memory_store.extract_profile_candidates`, `FactCandidate`):
+  - Mỗi fact trích ra kèm một độ tin cậy heuristic:
+    - 0.95: tên (*“mình tên là”*).
+    - 0.9: nơi ở có động từ cư trú rõ (*sống, đang ở, chuyển sang*), và đồ uống / món ăn / thú cưng.
+    - 0.85: nghề.
+    - 0.8: sở thích và style.
+    - 0.75: nơi ở chỉ có *“ở/tại”*.
+    - 0.4: mọi mệnh đề có dấu hiệu rào đón, dự định hoặc tin đồn (*có lẽ, có thể, hình như, sẽ, sắp, nghe nói, biết đâu, dự định*).
+  - `extract_profile_updates(message, min_confidence)` chỉ giữ fact có confidence ≥ ngưỡng.
+  - Advanced truyền vào `config.confidence_threshold`, mặc định 0.7, đọc từ `PROFILE_CONFIDENCE_THRESHOLD`.
+  - Style không bị hạ điểm vì hedge, vì *“trả lời ngắn gọn khi có thể”* vẫn là một preference chắc chắn.
+- **Đối chứng**: 3 hội thoại ngoài dataset, có câu rào đón như *“Có lẽ năm sau mình sẽ chuyển ra Hà Nội”*, *“Nghe nói Đà Nẵng đáng sống…”*, *“Biết đâu sau này mình nuôi thêm chó”*:
+
+| Ngưỡng | Recall | Câu trả lời chứa fact sai/chưa xác nhận | Fact ghi vào User.md |
+|---:|---:|---:|---:|
+| 0.0 (trước, không lọc) | 0.333 | 2/3 | 9 |
+| 0.7 (mặc định) | 1.000 | 0/3 | 8 |
+| 0.9 (quá chặt) | 0.667 | 0/3 | 6 |
+
+- **Đọc kết quả**:
+  - Không lọc thì dự định bị ghi như sự thật: nơi ở thành Hà Nội, thú cưng thành *“thêm chó”*.
+  - Ngưỡng 0.7 chặn đúng các câu rào đón, nhưng correction chắc chắn (*“Mình đã chuyển sang sống ở Đà Lạt”*) vẫn được ghi (test `test_threshold_changes_what_advanced_remembers`).
+  - Ngưỡng 0.9 bỏ cả fact đúng như *“Mình ở Vinh”* (0.75) và *“Mình làm QA engineer”* (0.85), nên recall giảm.
+- **Rủi ro**: confidence là luật từ khóa chứ không phải xác suất đã hiệu chỉnh. Câu khẳng định có chữ *“sẽ”* (*“mình sẽ luôn sống ở Huế”*) bị coi là không chắc, và ngược lại một câu bịa nhưng viết chắc nịch vẫn được ghi.
+
+### B2 — Memory decay có kiểm soát
+
+- **Cách làm** (`MemoryDecayPolicy`, `UserProfileStore.record_mentions/apply_decay`):
+  - Với field preference (`interests`, `response_style`), mỗi mục có số lần nhắc và thời điểm nhắc cuối, lưu trong `User.meta.json` cạnh `User.md`.
+  - `score = mentions × 0.5^(tuổi_ngày / half_life)`. Mục có score < `min_score` bị xóa khỏi `User.md`. Mục ghi tay (không có metadata) được giữ.
+  - Tên, nơi ở và nghề **không bao giờ decay**: các fact này chỉ đổi bằng correction tường minh, không phải vì người dùng không nhắc lại.
+  - Thời gian được inject qua `agent.clock`, nên thí nghiệm hoàn toàn xác định.
+  - Decay tắt mặc định (`decay_policy = None`) và khi tắt thì không tạo file metadata.
+- **Đối chứng**:
+  - Ngày 0, user *“Bình An”* nói đang sống ở Cần Thơ và thích Rust, Go, Python.
+  - Ngày 30, 60, 90: chỉ nhắc lại Python.
+  - Ngày 120: hỏi tên, nơi ở và mối quan tâm.
+
+| Policy | Mối quan tâm còn lại | Mục cũ bị quên | Fact còn đúng được giữ | Tên + nơi ở | User.md (bytes) |
+|---|---|---:|---:|---:|---:|
+| Không decay | Rust; Go; Python | 0/2 | có | có | 113 |
+| Half-life 30 ngày | Python | 2/2 | có | có | 103 |
+| Half-life 7 ngày (quá gắt) | (trống) | 2/2 | **không** | có | 64 |
+
+- **Tác động lên recall**:
+  - Half-life 30 ngày bỏ được Rust và Go: score = 1 × 0.5⁴ ≈ 0.06 < 0.3.
+  - Python vẫn được giữ: score = 4 × 0.5¹ = 2.
+  - Hồ sơ gọn hơn, nên giảm chi phí prompt cố định mà Advanced phải trả ở mọi lượt.
+- **Nguy cơ quên fact còn đúng**:
+  - Half-life 7 ngày quên cả Python, dù người dùng vẫn thích, chỉ vì 30 ngày chưa nhắc lại (test `test_aggressive_decay_can_forget_still_true_fact`).
+  - Vì vậy decay chỉ áp dụng cho preference, half-life cần đủ dài, và mỗi lần nhắc lại sẽ tăng `mentions`.
+  - Còn một hạn chế: người dùng ít nói nhưng có sở thích ổn định vẫn có thể bị quên.
+
+### B3 — Live mode: không thực hiện
+
+Repo không có API key nên không có log live thật để so với offline. Tôi không viết code live mà không chạy được, và không tạo log giả. `_maybe_build_langchain_agent` ném `NotImplementedError` kèm thông báo rõ ràng; phần core luôn chạy offline.
+
+### Tự chấm (điểm cuối cùng do TA quyết định)
 
 | Mã | Tiêu chí | Tự chấm |
 |---|---|---:|
@@ -179,7 +240,10 @@ Số liệu lấy từ log gốc [`lab/results/benchmark.txt`](../../lab/results
 | C9 | Test cá nhân | 5/5 |
 | C10 | Báo cáo và bằng chứng | 10/10 |
 | | **Bắt buộc** | **99/100** |
-| | **Bonus** | **0/10** |
+| B1 | Confidence threshold, có đối chứng trước/sau | +3 |
+| B2 | Memory decay, có test thời gian xác định | +3 |
+| B3 | Live mode | 0 (không làm) |
+| | **Bonus** | **6/10** |
 
 - Phần còn thiếu:
   - Extraction phụ thuộc danh sách địa danh và danh sách chức danh.
@@ -188,7 +252,7 @@ Số liệu lấy từ log gốc [`lab/results/benchmark.txt`](../../lab/results
 
 ## AI, tài liệu tham khảo và khó khăn
 
-- **Công cụ AI**: Claude Code (Anthropic), dùng để đọc đề, gợi ý cấu trúc code, viết regex trích fact, viết test, review code và soạn báo cáo.
+- **Công cụ AI**: Claude Code (Anthropic), dùng để đọc đề, gợi ý cấu trúc code, viết regex trích fact, thiết kế và viết phần bonus B1/B2, viết test, review code và soạn báo cáo. Các commit có dòng `Co-Authored-By` ghi nhận phần hỗ trợ này.
   - Cách tự kiểm chứng: chạy lại toàn bộ test và benchmark trên máy; in từng câu trả lời recall và đối chiếu thủ công với `User.md` và summary; đọc từng finding của bước review và thử lại bằng input cụ thể trước khi sửa.
   - Mọi số liệu trong báo cáo đều lấy từ log chạy thật.
 - **Tài liệu**: `docs/contracts.md`, `docs/CHECKPOINTS.md`, `docs/student_guide.md`, `docs/RUBRIC.md`; helper `vi_text.py` của đề; tài liệu Python cho `re`, `unicodedata`, `pathlib`, `tempfile`.
